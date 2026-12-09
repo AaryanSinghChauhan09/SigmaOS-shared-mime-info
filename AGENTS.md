@@ -20,12 +20,9 @@ cargo fmt --check
 
 ## Component notes
 
-- pkg-config-compatible `.pc` parser/resolver: `Name:`/`Version:` fields,
-  `key=value` variables, `${var}`/`${pcfiledir}` expansion, `Requires` /
-  `Requires.private` recursion (comma and whitespace separated, version
-  constraints `= != < <= > >=`), `--cflags/--libs/--static/--modversion/
-  --exists/--variable/--atleast-version/--exact-version/--print-requires`.
-- Search path: `PKG_CONFIG_PATH`, `PKG_CONFIG_LIBDIR`, then compiled-in
-  defaults; `*`/`?` glob expansion in path components.
-- System default dirs (`/usr/include`, `/usr/lib`, ...) filtered from
-  output like upstream pkg-config.
+- update-mime-database(1)-compatible freedesktop MIME compiler: reads
+  `*.xml` mime packages from `<dir>/packages`, compiles them into
+  `<dir>/mime/freedesktop.org.xml` plus the flat index files
+  (`globs`, `globs2`, `magic`, `magic2`, `subclasses`, `aliases`,
+  `icons`, `generic-icons`, `media`, `fonts`, `treemagic`, `cdata`,
+  `root.xml`) matching the shared-mime-info on-disk format.
