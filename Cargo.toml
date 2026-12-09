@@ -1,10 +1,10 @@
 [package]
-name = "sigmaos_shared_mime_info"
+name = "sigmaos-shared-mime-info"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
 authors = ["SigmaOS Contributors"]
-description = "SigmaOS component: SigmaOS-shared-mime-info"
+description = "shared-mime-info(1)-compatible freedesktop MIME database compiler"
 repository = "https://github.com/AaryanSinghChauhan09/SigmaOS-shared-mime-info"
 license = "GPL-3.0-or-later"
 keywords = ["sigmaos", "os", "systems"]
@@ -12,12 +12,17 @@ categories = ["os"]
 publish = false
 
 [lib]
-name = "sigmaos_shared_mime_info_lib"
+name = "sigmaos_shared_mime_info"
 path = "src/lib.rs"
 crate-type = ["rlib"]
 
+[[bin]]
+name = "update-mime-database"
+path = "src/main.rs"
+
 [dependencies]
 thiserror = "1.0"
+quick-xml = "0.31"
 log = "0.4"
 
 [dev-dependencies]

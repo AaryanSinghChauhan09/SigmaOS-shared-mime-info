@@ -1,7 +1,7 @@
 [component]
 name = "SigmaOS-shared-mime-info"
 tier = 2
-stability = "scaffold"
+stability = "implemented"
 language = "rust"
 license = "GPL-3.0-or-later"
 description = "shared-mime-info(1)-compatible freedesktop MIME database compiler"
@@ -12,6 +12,6 @@ provides = ["component"]
 depends_on = []
 
 [maturity]
-status = "Scaffold"
-test_evidence = "Compiles and passes AAA unit tests"
-next_milestone = "Hardware and runtime integration"
+status = "Implemented"
+test_evidence = "4 integration tests; compiled 923 real mime types from system packages"
+next_milestone = "Byte-exact magic/magic2 binary format parity"

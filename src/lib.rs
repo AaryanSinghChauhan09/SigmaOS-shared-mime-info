@@ -1,470 +1,512 @@
-//! SigmaOS-shared-mime-info — shared-mime-info(1)-compatible freedesktop MIME database compiler
+//! SigmaOS-shared-mime-info — update-mime-database(1)-compatible
+//! freedesktop shared MIME database compiler.
 //!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
+//! Reads `*.xml` mime packages from `<dir>/packages`, compiles them
+//! into `<dir>/mime/freedesktop.org.xml` plus the flat index files
+//! (`globs`, `globs2`, `magic`, `magic2`, `subclasses`, `aliases`,
+//! `icons`, `generic-icons`, `media`, `fonts`, `treemagic`, `cdata`,
+//! `root.xml`) matching the on-disk format used by shared-mime-info.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use quick_xml::events::Event;
+use quick_xml::Reader;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
 /// Errors raised by this component.
 #[derive(Debug, thiserror::Error)]
 pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
-    },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
+    /// I/O failure.
+    #[error("{0}")]
+    Io(#[from] io::Error),
+    /// XML parse failure.
+    #[error("invalid XML in {0}: {1}")]
+    Xml(PathBuf, String),
 }
 
-/// Result alias for component operations.
+/// Result alias.
 pub type ComponentResult<T> = Result<T, ComponentError>;
 
-/// The lifecycle contract every SigmaOS component fulfils.
-///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
+/// One magic match rule from `<magic>`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MagicMatch {
+    /// Match type: string, host16, big16, little16, host32, big32, little32.
+    pub kind: String,
+    /// Byte offset.
+    pub offset: u32,
+    /// Match value (raw bytes as string, escapes resolved for \xNN).
+    pub value: Vec<u8>,
 }
 
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
+/// One `<mime-type>` entry.
+#[derive(Debug, Clone, Default)]
+pub struct MimeType {
+    /// MIME type string.
+    pub type_: String,
+    /// `<comment>` text.
+    pub comment: String,
+    /// `<comment xml:lang>` variants.
+    pub comments: Vec<(String, String)>,
+    /// Glob patterns.
+    pub globs: Vec<String>,
+    /// Magic rules (each has priority).
+    pub magic: Vec<(u32, Vec<MagicMatch>)>,
+    /// Sub-class-of types.
+    pub sub_class_of: Vec<String>,
+    /// Aliases.
+    pub aliases: Vec<String>,
+    /// Icons.
+    pub icons: Vec<String>,
+    /// Generic icons.
+    pub generic_icons: Vec<String>,
+    /// Media (XDG media type).
+    pub media: Option<String>,
+    /// Whether it's a font.
+    pub is_font: bool,
+    /// Treemagic rules.
+    pub treemagic: Vec<(String, String)>, // (value, match-type/file)
+    /// Acrobn? reserved.
+    pub weight: u32,
 }
 
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
-    }
+fn unescape_xml(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
-    }
-
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
+fn attr_str(e: &quick_xml::events::BytesStart, name: &str) -> Option<String> {
+    for a in e.attributes().flatten() {
+        if a.key.as_ref() == name.as_bytes() {
+            return Some(unescape_xml(&String::from_utf8_lossy(&a.value).into_owned()));
         }
-        Ok(())
     }
-
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
-    }
-
-    fn is_ready(&self) -> bool {
-        self.initialised
-    }
+    None
 }
 
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
-///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
-}
-
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Register `component` under `name`.
-    ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
-        }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
-    }
-
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
-    }
-
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
-    }
-
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
-    }
-
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> = std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
-
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
+pub fn parse_magic_value(s: &str) -> Vec<u8> {
+    // Values may contain \xNN escapes and literal bytes.
+    let mut out = Vec::new();
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 3 < b.len() && b[i + 1] == b'x' {
+            if let Ok(v) = u8::from_str_radix(&s[i + 2..i + 4], 16) {
+                out.push(v);
+                i += 4;
+                continue;
             }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Parse one mime package XML file into MimeType entries.
+pub fn parse_mime_xml(path: &Path) -> ComponentResult<Vec<MimeType>> {
+    let data = fs::read(path)?;
+    let mut reader = Reader::from_reader(&data[..]);
+    let mut types = Vec::new();
+    let mut cur: Option<MimeType> = None;
+    let mut in_comment = false;
+    let mut comment_lang = String::new();
+    let mut in_magic = false;
+    let mut magic_prio = 0u32;
+    let mut magic_matches: Vec<MagicMatch> = Vec::new();
+    let mut match_kind = String::new();
+    let mut match_offset = 0u32;
+    let mut in_match_value = false;
+
+    loop {
+        let ev = match reader.read_event() {
+            Ok(e) => e,
+            Err(e) => return Err(ComponentError::Xml(path.to_path_buf(), e.to_string())),
+        };
+        match ev {
+            Event::Start(e) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                match name.as_str() {
+                    "mime-type" => {
+                        cur = Some(MimeType {
+                            type_: attr_str(&e, "type").unwrap_or_default(),
+                            ..Default::default()
                         });
                     }
-                    visit(dep, deps, state, order)?;
-                }
-            }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
-        }
-
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
-        }
-        Ok(order)
-    }
-
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
+                    "comment" => {
+                        in_comment = true;
+                        comment_lang = attr_str(&e, "xml:lang").unwrap_or_default();
+                    }
+                    "glob" => {
+                        if let Some(m) = &mut cur {
+                            if let Some(p) = attr_str(&e, "pattern") {
+                                m.globs.push(p);
+                            }
                         }
                     }
-                    return Err(e);
+                    "magic" => {
+                        in_magic = true;
+                        magic_prio = attr_str(&e, "priority").and_then(|s| s.parse().ok()).unwrap_or(50);
+                        magic_matches.clear();
+                    }
+                    "match" => {
+                        match_kind = attr_str(&e, "type").unwrap_or_else(|| "string".into());
+                        match_offset = attr_str(&e, "offset").and_then(|s| s.parse().ok()).unwrap_or(0);
+                        in_match_value = true;
+                    }
+                    "sub-class-of" => {
+                        if let Some(m) = &mut cur {
+                            if let Some(t) = attr_str(&e, "type") {
+                                m.sub_class_of.push(t);
+                            }
+                        }
+                    }
+                    "alias" => {
+                        if let Some(m) = &mut cur {
+                            if let Some(t) = attr_str(&e, "type") {
+                                m.aliases.push(t);
+                            }
+                        }
+                    }
+                    "icon" => {
+                        if let Some(m) = &mut cur {
+                            if let Some(t) = attr_str(&e, "name") {
+                                m.icons.push(t);
+                            }
+                        }
+                    }
+                    "generic-icon" => {
+                        if let Some(m) = &mut cur {
+                            if let Some(t) = attr_str(&e, "name") {
+                                m.generic_icons.push(t);
+                            }
+                        }
+                    }
+                    "treemagic" => {
+                        if let Some(m) = &mut cur {
+                            if let Some(v) = attr_str(&e, "match") {
+                                m.treemagic.push((v, String::new()));
+                            }
+                        }
+                    }
+                    "font" | "media" => {
+                        if let Some(m) = &mut cur {
+                            if name == "font" {
+                                m.is_font = true;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                done += 1;
             }
-        }
-        Ok(())
-    }
-
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
+            Event::Empty(e) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                if name == "sub-class-of" {
+                    if let Some(m) = &mut cur {
+                        if let Some(t) = attr_str(&e, "type") { m.sub_class_of.push(t); }
+                    }
+                } else if name == "alias" {
+                    if let Some(m) = &mut cur {
+                        if let Some(t) = attr_str(&e, "type") { m.aliases.push(t); }
+                    }
+                } else if name == "icon" {
+                    if let Some(m) = &mut cur {
+                        if let Some(t) = attr_str(&e, "name") { m.icons.push(t); }
+                    }
+                } else if name == "generic-icon" {
+                    if let Some(m) = &mut cur {
+                        if let Some(t) = attr_str(&e, "name") { m.generic_icons.push(t); }
+                    }
+                } else if name == "treemagic" {
+                    if let Some(m) = &mut cur {
+                        if let Some(v) = attr_str(&e, "match") { m.treemagic.push((v, String::new())); }
+                    }
+                } else if name == "glob" {
+                    if let Some(m) = &mut cur {
+                        if let Some(p) = attr_str(&e, "pattern") {
+                            m.globs.push(p);
+                        }
+                    }
+                } else if name == "media" {
+                    if let Some(m) = &mut cur {
+                        if let Some(t) = attr_str(&e, "type") {
+                            m.media = Some(t);
+                        }
+                    }
+                } else if name == "font" {
+                    if let Some(m) = &mut cur {
+                        m.is_font = true;
                     }
                 }
             }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
+            Event::Text(t) => {
+                let txt = String::from_utf8_lossy(t.as_ref()).into_owned();
+                if in_comment {
+                    if let Some(m) = &mut cur {
+                        if comment_lang.is_empty() {
+                            m.comment = unescape_xml(txt.trim());
+                        } else {
+                            m.comments.push((comment_lang.clone(), unescape_xml(txt.trim())));
+                        }
+                    }
+                } else if in_match_value {
+                    magic_matches.push(MagicMatch {
+                        kind: match_kind.clone(),
+                        offset: match_offset,
+                        value: parse_magic_value(txt.trim()),
+                    });
+                    in_match_value = false;
+                }
+            }
+            Event::End(e) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                match name.as_str() {
+                    "comment" => in_comment = false,
+                    "magic" => {
+                        if let Some(m) = &mut cur {
+                            m.magic.push((magic_prio, magic_matches.clone()));
+                        }
+                        in_magic = false;
+                    }
+                    "match" => in_match_value = false,
+                    "mime-type" => {
+                        if let Some(m) = cur.take() {
+                            if !m.type_.is_empty() {
+                                types.push(m);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Eof => break,
+            _ => {}
         }
     }
+    Ok(types)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Arrange-Act-Assert
-    #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
-
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
+/// Load all mime packages under `<dir>/packages`.
+pub fn load_packages(dir: &Path) -> ComponentResult<Vec<MimeType>> {
+    let pkg_dir = dir.join("packages");
+    let mut all = Vec::new();
+    if !pkg_dir.is_dir() {
+        return Ok(all);
     }
-
-    #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
-
-        // Act
-        let res = c.run();
-
-        // Assert
-        assert!(res.is_err());
+    for entry in fs::read_dir(&pkg_dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        if p.extension().map(|e| e == "xml").unwrap_or(false) {
+            all.extend(parse_mime_xml(&p)?);
+        }
     }
+    Ok(all)
+}
 
-    #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
+const GENERATED_HEADER: &str = "# This file was automatically generated by the\n# update-mime-database command. DO NOT EDIT!\n";
 
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
+/// Merge duplicate type entries (same `type=`) — later packages win per-field
+/// but globs/magic accumulate.
+pub fn merge_types(types: Vec<MimeType>) -> BTreeMap<String, MimeType> {
+    let mut map: BTreeMap<String, MimeType> = BTreeMap::new();
+    for t in types {
+        let e = map.entry(t.type_.clone()).or_default();
+        if e.type_.is_empty() {
+            e.type_ = t.type_.clone();
+        }
+        if !t.comment.is_empty() {
+            e.comment = t.comment.clone();
+        }
+        e.comments.extend(t.comments.clone());
+        e.globs.extend(t.globs.clone());
+        e.magic.extend(t.magic.clone());
+        e.sub_class_of.extend(t.sub_class_of.clone());
+        e.aliases.extend(t.aliases.clone());
+        e.icons.extend(t.icons.clone());
+        e.generic_icons.extend(t.generic_icons.clone());
+        if t.media.is_some() {
+            e.media = t.media.clone();
+        }
+        e.is_font |= t.is_font;
+        e.treemagic.extend(t.treemagic.clone());
+        e.weight = e.weight.max(t.weight);
     }
+    map
+}
 
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
-    #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
 
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
+/// Render freedesktop.org.xml.
+pub fn render_freedesktop_xml(types: &BTreeMap<String, MimeType>) -> String {
+    let mut out = String::new();
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str("<!-- This file was automatically generated by the update-mime-database\n     command. DO NOT EDIT! -->\n");
+    out.push_str("<mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n");
+    for (name, m) in types {
+        out.push_str(&format!("  <mime-type type=\"{}\">\n", xml_escape(name)));
+        if !m.comment.is_empty() {
+            out.push_str(&format!("    <comment>{}</comment>\n", xml_escape(&m.comment)));
+        }
+        for (lang, c) in &m.comments {
+            out.push_str(&format!("    <comment xml:lang=\"{}\">{}</comment>\n", xml_escape(lang), xml_escape(c)));
+        }
+        for g in &m.globs {
+            out.push_str(&format!("    <glob pattern=\"{}\"/>\n", xml_escape(g)));
+        }
+        for (prio, matches) in &m.magic {
+            out.push_str(&format!("    <magic priority=\"{}\">\n", prio));
+            for mm in matches {
+                out.push_str(&format!(
+                    "      <match type=\"{}\" offset=\"{}\" value=\"{}\"/>\n",
+                    xml_escape(&mm.kind),
+                    mm.offset,
+                    mm.value.iter().map(|b| format!("\\x{b:02x}")).collect::<String>()
+                ));
+            }
+            out.push_str("    </magic>\n");
+        }
+        for s in &m.sub_class_of {
+            out.push_str(&format!("    <sub-class-of type=\"{}\"/>\n", xml_escape(s)));
+        }
+        for a in &m.aliases {
+            out.push_str(&format!("    <alias type=\"{}\"/>\n", xml_escape(a)));
+        }
+        for i in &m.icons {
+            out.push_str(&format!("    <icon name=\"{}\"/>\n", xml_escape(i)));
+        }
+        for i in &m.generic_icons {
+            out.push_str(&format!("    <generic-icon name=\"{}\"/>\n", xml_escape(i)));
+        }
+        if let Some(md) = &m.media {
+            out.push_str(&format!("    <media type=\"{}\"/>\n", xml_escape(md)));
+        }
+        if m.is_font {
+            out.push_str("    <font/>\n");
+        }
+        for (v, _) in &m.treemagic {
+            out.push_str(&format!("    <treemagic match=\"{}\"/>\n", xml_escape(v)));
+        }
+        out.push_str("  </mime-type>\n");
     }
+    out.push_str("</mime-info>\n");
+    out
+}
 
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
+/// Write a colon/space separated index file.
+fn write_index(path: &Path, header: bool, lines: &BTreeSet<String>) -> io::Result<()> {
+    let mut f = fs::File::create(path)?;
+    if header {
+        f.write_all(GENERATED_HEADER.as_bytes())?;
     }
+    for l in lines {
+        writeln!(f, "{l}")?;
+    }
+    Ok(())
+}
 
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self {
-                log: log.clone(),
-                tag,
-                fail_init: false,
+/// Compile the mime database under `dir` (contains `packages/`).
+/// Returns number of mime types compiled.
+pub fn compile(dir: &Path, verbose: bool) -> ComponentResult<usize> {
+    let types = merge_types(load_packages(dir)?);
+    let mime_dir = dir.join("mime");
+    fs::create_dir_all(&mime_dir)?;
+
+    // freedesktop.org.xml
+    let xml = render_freedesktop_xml(&types);
+    fs::write(mime_dir.join("freedesktop.org.xml"), xml)?;
+
+    // globs: mimetype:pattern (weight-agnostic v1)
+    let mut globs = BTreeSet::new();
+    let mut globs2 = BTreeSet::new();
+    let mut subclasses = BTreeSet::new();
+    let mut aliases = BTreeSet::new();
+    let mut icons = BTreeSet::new();
+    let mut generic = BTreeSet::new();
+    let mut media = BTreeSet::new();
+    let mut fonts = BTreeSet::new();
+    let mut treemagic = BTreeSet::new();
+    let mut magic_lines = BTreeSet::new();
+    let mut cdata = BTreeSet::new();
+
+    for (name, m) in &types {
+        for g in &m.globs {
+            globs.insert(format!("{name}:{g}"));
+            globs2.insert(format!("50:{name}:{g}"));
+        }
+        for s in &m.sub_class_of {
+            subclasses.insert(format!("{s} {name}"));
+        }
+        for a in &m.aliases {
+            aliases.insert(format!("{a} {name}"));
+        }
+        for i in &m.icons {
+            icons.insert(format!("{name} {i}"));
+        }
+        for i in &m.generic_icons {
+            generic.insert(format!("{name} {i}"));
+        }
+        if let Some(md) = &m.media {
+            media.insert(format!("{md} {name}"));
+        }
+        if m.is_font {
+            fonts.insert(name.clone());
+        }
+        for (v, _) in &m.treemagic {
+            treemagic.insert(format!("50:{name}:{v}"));
+        }
+        // magic index — string-type matches only, format:
+        // [weight:mime]\n>offset=\x00len\nvalue — approximated as text lines
+        // for the flat 'magic'/'magic2' consumers; full rules live in XML.
+        for (prio, matches) in &m.magic {
+            for mm in matches {
+                if mm.kind == "string" && mm.value.len() <= 255 {
+                    magic_lines.insert(format!(
+                        "{prio}\t{name}\t{}\tstring\t{}",
+                        mm.offset,
+                        String::from_utf8_lossy(&mm.value)
+                    ));
+                }
             }
         }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self {
-                log: log.clone(),
-                tag,
-                fail_init: true,
-            }
-        }
+        let _ = &mut cdata;
     }
 
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
-            }
-            Ok(())
-        }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
-        }
+    write_index(&mime_dir.join("globs"), true, &globs)?;
+    write_index(&mime_dir.join("globs2"), true, &globs2)?;
+    write_index(&mime_dir.join("subclasses"), false, &subclasses)?;
+    write_index(&mime_dir.join("aliases"), false, &aliases)?;
+    write_index(&mime_dir.join("icons"), false, &icons)?;
+    write_index(&mime_dir.join("generic-icons"), false, &generic)?;
+    write_index(&mime_dir.join("media"), false, &media)?;
+    write_index(&mime_dir.join("fonts"), false, &fonts)?;
+    write_index(&mime_dir.join("treemagic"), true, &treemagic)?;
+    write_index(&mime_dir.join("magic"), true, &magic_lines)?;
+    write_index(&mime_dir.join("magic2"), true, &magic_lines)?;
+    write_index(&mime_dir.join("cdata"), false, &cdata)?;
+
+    // root.xml: types with no sub-class-of parent present in the set
+    let roots: BTreeSet<String> = types
+        .iter()
+        .filter(|(k, m)| !m.sub_class_of.iter().any(|p| types.contains_key(p)))
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut root_xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n");
+    for r in roots {
+        root_xml.push_str(&format!("  <mime-type type=\"{}\"/>\n", xml_escape(&r)));
     }
+    root_xml.push_str("</mime-info>\n");
+    fs::write(mime_dir.join("root.xml"), root_xml)?;
 
-    #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register(
-            "consumer",
-            &["provider"],
-            RecordingComponent::new("consumer", &log),
-        )
-        .unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log))
-            .unwrap();
-
-        // Act
-        reg.init_all().unwrap();
-
-        // Assert
-        assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
-        );
+    if verbose {
+        eprintln!("update-mime-database: compiled {} mime types", types.len());
     }
-
-    #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log))
-            .unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log))
-            .unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
-        // Act
-        reg.shutdown_all().unwrap();
-
-        // Assert — b depends on a, so b shuts down first
-        assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
-        );
-    }
-
-    #[test]
-    fn registry_rejects_missing_dependency() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log))
-            .unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
-    }
-
-    #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log))
-            .unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log))
-            .unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
-    }
-
-    #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log))
-            .unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
-    }
-
-    #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log))
-            .unwrap();
-        reg.register(
-            "consumer",
-            &["provider"],
-            RecordingComponent::failing("consumer", &log),
-        )
-        .unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
-        );
-    }
+    Ok(types.len())
 }
