@@ -20,9 +20,18 @@ fn main() -> ExitCode {
     for a in env::args().skip(1) {
         match a.as_str() {
             "-v" => verbose = true,
-            "-h" | "--help" => { print!("{USAGE}"); return ExitCode::SUCCESS; }
-            "-V" | "--version" => { println!("update-mime-database 0.1.0 (SigmaOS)"); return ExitCode::SUCCESS; }
-            _ if a.starts_with('-') => { eprintln!("update-mime-database: invalid option: {a}"); return ExitCode::from(1); }
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            "-V" | "--version" => {
+                println!("update-mime-database 0.1.0 (SigmaOS)");
+                return ExitCode::SUCCESS;
+            }
+            _ if a.starts_with('-') => {
+                eprintln!("update-mime-database: invalid option: {a}");
+                return ExitCode::from(1);
+            }
             _ => dirs.push(a),
         }
     }
@@ -31,8 +40,19 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
     match compile(&PathBuf::from(&dirs[0]), verbose) {
-        Ok(n) => { if verbose { eprintln!("{n} types"); } ExitCode::SUCCESS }
-        Err(ComponentError::Io(e)) => { eprintln!("update-mime-database: {e}"); ExitCode::from(1) }
-        Err(e) => { eprintln!("update-mime-database: {e}"); ExitCode::from(1) }
+        Ok(n) => {
+            if verbose {
+                eprintln!("{n} types");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(ComponentError::Io(e)) => {
+            eprintln!("update-mime-database: {e}");
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!("update-mime-database: {e}");
+            ExitCode::from(1)
+        }
     }
 }

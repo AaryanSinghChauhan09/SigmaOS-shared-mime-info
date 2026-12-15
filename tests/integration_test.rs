@@ -79,8 +79,16 @@ fn compiles_database() {
 #[test]
 fn merge_dedupes() {
     let types = vec![
-        MimeType { type_: "a/b".into(), globs: vec!["*.x".into()], ..Default::default() },
-        MimeType { type_: "a/b".into(), globs: vec!["*.y".into()], ..Default::default() },
+        MimeType {
+            type_: "a/b".into(),
+            globs: vec!["*.x".into()],
+            ..Default::default()
+        },
+        MimeType {
+            type_: "a/b".into(),
+            globs: vec!["*.y".into()],
+            ..Default::default()
+        },
     ];
     let m = merge_types(types);
     assert_eq!(m.len(), 1);

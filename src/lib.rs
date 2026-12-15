@@ -84,7 +84,9 @@ fn unescape_xml(s: &str) -> String {
 fn attr_str(e: &quick_xml::events::BytesStart, name: &str) -> Option<String> {
     for a in e.attributes().flatten() {
         if a.key.as_ref() == name.as_bytes() {
-            return Some(unescape_xml(&String::from_utf8_lossy(&a.value).into_owned()));
+            return Some(unescape_xml(
+                &String::from_utf8_lossy(&a.value).into_owned(),
+            ));
         }
     }
     None
@@ -152,12 +154,16 @@ pub fn parse_mime_xml(path: &Path) -> ComponentResult<Vec<MimeType>> {
                     }
                     "magic" => {
                         in_magic = true;
-                        magic_prio = attr_str(&e, "priority").and_then(|s| s.parse().ok()).unwrap_or(50);
+                        magic_prio = attr_str(&e, "priority")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(50);
                         magic_matches.clear();
                     }
                     "match" => {
                         match_kind = attr_str(&e, "type").unwrap_or_else(|| "string".into());
-                        match_offset = attr_str(&e, "offset").and_then(|s| s.parse().ok()).unwrap_or(0);
+                        match_offset = attr_str(&e, "offset")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
                         in_match_value = true;
                     }
                     "sub-class-of" => {
@@ -209,23 +215,33 @@ pub fn parse_mime_xml(path: &Path) -> ComponentResult<Vec<MimeType>> {
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 if name == "sub-class-of" {
                     if let Some(m) = &mut cur {
-                        if let Some(t) = attr_str(&e, "type") { m.sub_class_of.push(t); }
+                        if let Some(t) = attr_str(&e, "type") {
+                            m.sub_class_of.push(t);
+                        }
                     }
                 } else if name == "alias" {
                     if let Some(m) = &mut cur {
-                        if let Some(t) = attr_str(&e, "type") { m.aliases.push(t); }
+                        if let Some(t) = attr_str(&e, "type") {
+                            m.aliases.push(t);
+                        }
                     }
                 } else if name == "icon" {
                     if let Some(m) = &mut cur {
-                        if let Some(t) = attr_str(&e, "name") { m.icons.push(t); }
+                        if let Some(t) = attr_str(&e, "name") {
+                            m.icons.push(t);
+                        }
                     }
                 } else if name == "generic-icon" {
                     if let Some(m) = &mut cur {
-                        if let Some(t) = attr_str(&e, "name") { m.generic_icons.push(t); }
+                        if let Some(t) = attr_str(&e, "name") {
+                            m.generic_icons.push(t);
+                        }
                     }
                 } else if name == "treemagic" {
                     if let Some(m) = &mut cur {
-                        if let Some(v) = attr_str(&e, "match") { m.treemagic.push((v, String::new())); }
+                        if let Some(v) = attr_str(&e, "match") {
+                            m.treemagic.push((v, String::new()));
+                        }
                     }
                 } else if name == "glob" {
                     if let Some(m) = &mut cur {
@@ -252,7 +268,8 @@ pub fn parse_mime_xml(path: &Path) -> ComponentResult<Vec<MimeType>> {
                         if comment_lang.is_empty() {
                             m.comment = unescape_xml(txt.trim());
                         } else {
-                            m.comments.push((comment_lang.clone(), unescape_xml(txt.trim())));
+                            m.comments
+                                .push((comment_lang.clone(), unescape_xml(txt.trim())));
                         }
                     }
                 } else if in_match_value {
@@ -341,7 +358,10 @@ pub fn merge_types(types: Vec<MimeType>) -> BTreeMap<String, MimeType> {
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 /// Render freedesktop.org.xml.
@@ -353,10 +373,17 @@ pub fn render_freedesktop_xml(types: &BTreeMap<String, MimeType>) -> String {
     for (name, m) in types {
         out.push_str(&format!("  <mime-type type=\"{}\">\n", xml_escape(name)));
         if !m.comment.is_empty() {
-            out.push_str(&format!("    <comment>{}</comment>\n", xml_escape(&m.comment)));
+            out.push_str(&format!(
+                "    <comment>{}</comment>\n",
+                xml_escape(&m.comment)
+            ));
         }
         for (lang, c) in &m.comments {
-            out.push_str(&format!("    <comment xml:lang=\"{}\">{}</comment>\n", xml_escape(lang), xml_escape(c)));
+            out.push_str(&format!(
+                "    <comment xml:lang=\"{}\">{}</comment>\n",
+                xml_escape(lang),
+                xml_escape(c)
+            ));
         }
         for g in &m.globs {
             out.push_str(&format!("    <glob pattern=\"{}\"/>\n", xml_escape(g)));
@@ -368,7 +395,10 @@ pub fn render_freedesktop_xml(types: &BTreeMap<String, MimeType>) -> String {
                     "      <match type=\"{}\" offset=\"{}\" value=\"{}\"/>\n",
                     xml_escape(&mm.kind),
                     mm.offset,
-                    mm.value.iter().map(|b| format!("\\x{b:02x}")).collect::<String>()
+                    mm.value
+                        .iter()
+                        .map(|b| format!("\\x{b:02x}"))
+                        .collect::<String>()
                 ));
             }
             out.push_str("    </magic>\n");
