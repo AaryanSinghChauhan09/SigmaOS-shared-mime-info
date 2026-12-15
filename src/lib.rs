@@ -84,14 +84,13 @@ fn unescape_xml(s: &str) -> String {
 fn attr_str(e: &quick_xml::events::BytesStart, name: &str) -> Option<String> {
     for a in e.attributes().flatten() {
         if a.key.as_ref() == name.as_bytes() {
-            return Some(unescape_xml(
-                &String::from_utf8_lossy(&a.value).into_owned(),
-            ));
+            return Some(unescape_xml(String::from_utf8_lossy(&a.value).as_ref()));
         }
     }
     None
 }
 
+/// Parse a `<match>` value: `\xNN` escapes and literal bytes.
 pub fn parse_magic_value(s: &str) -> Vec<u8> {
     // Values may contain \xNN escapes and literal bytes.
     let mut out = Vec::new();
@@ -119,7 +118,6 @@ pub fn parse_mime_xml(path: &Path) -> ComponentResult<Vec<MimeType>> {
     let mut cur: Option<MimeType> = None;
     let mut in_comment = false;
     let mut comment_lang = String::new();
-    let mut in_magic = false;
     let mut magic_prio = 0u32;
     let mut magic_matches: Vec<MagicMatch> = Vec::new();
     let mut match_kind = String::new();
@@ -153,7 +151,6 @@ pub fn parse_mime_xml(path: &Path) -> ComponentResult<Vec<MimeType>> {
                         }
                     }
                     "magic" => {
-                        in_magic = true;
                         magic_prio = attr_str(&e, "priority")
                             .and_then(|s| s.parse().ok())
                             .unwrap_or(50);
@@ -289,7 +286,6 @@ pub fn parse_mime_xml(path: &Path) -> ComponentResult<Vec<MimeType>> {
                         if let Some(m) = &mut cur {
                             m.magic.push((magic_prio, magic_matches.clone()));
                         }
-                        in_magic = false;
                     }
                     "match" => in_match_value = false,
                     "mime-type" => {
@@ -525,7 +521,7 @@ pub fn compile(dir: &Path, verbose: bool) -> ComponentResult<usize> {
     // root.xml: types with no sub-class-of parent present in the set
     let roots: BTreeSet<String> = types
         .iter()
-        .filter(|(k, m)| !m.sub_class_of.iter().any(|p| types.contains_key(p)))
+        .filter(|(_, m)| !m.sub_class_of.iter().any(|p| types.contains_key(p)))
         .map(|(k, _)| k.clone())
         .collect();
     let mut root_xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n");
