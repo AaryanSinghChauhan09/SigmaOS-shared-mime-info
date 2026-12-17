@@ -26,3 +26,7 @@ cargo fmt --check
   (`globs`, `globs2`, `magic`, `magic2`, `subclasses`, `aliases`,
   `icons`, `generic-icons`, `media`, `fonts`, `treemagic`, `cdata`,
   `root.xml`) matching the shared-mime-info on-disk format.
+
+## Repository Skill
+
+- Read `.agents/skills/sigmaos-shared-mime-info-maintenance/SKILL.md` before changing code, tests, manifests, or documentation.
