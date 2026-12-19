@@ -1,6 +1,6 @@
 ---
 name: sigmaos-shared-mime-info-maintenance
-description: Maintain SigmaOS-shared-mime-info (system): shared-mime-info(1)-compatible freedesktop MIME database compiler
+description: "Maintain SigmaOS-shared-mime-info (system): shared-mime-info(1)-compatible freedesktop MIME database compiler"
 ---
 
 # SigmaOS-shared-mime-info Maintenance & Parity Skill
