@@ -8,7 +8,7 @@ description = "shared-mime-info(1)-compatible freedesktop MIME database compiler
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["update-mime-database", "sigmaos-shared-mime-info"]
 depends_on = []
 
 [maturity]
