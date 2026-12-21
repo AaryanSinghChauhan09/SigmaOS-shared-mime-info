@@ -4,7 +4,7 @@ shared-mime-info(1)-compatible freedesktop MIME database compiler
 
 ## Overview
 
-`SigmaOS-shared-mime-info` is a SigmaOS component repository. It follows the fleet-wide
+`SigmaOS-shared-mime-info` — shared-mime-info(1)-compatible freedesktop MIME database compiler. It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 
