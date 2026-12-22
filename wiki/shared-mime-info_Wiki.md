@@ -6,7 +6,7 @@ shared-mime-info(1)-compatible freedesktop MIME database compiler
 
 SigmaOS-shared-mime-info is a SigmaOS component. **Language:** rust · **Tier:** 2 · **Stability:** implemented
 
-**Provides:** `component`
+**Provides:** `update-mime-database`, `sigmaos-shared-mime-info`
 
 **Depends on:** (none)
 
