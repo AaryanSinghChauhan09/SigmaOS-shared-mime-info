@@ -20,7 +20,7 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 - **Unpushed commits:** 0
 - **Registry:** declared in COMPONENTS.toml
 - **Interconnect:** `tools-sigmaos.sh` present
-- **Provides:** `update-mime-database`, `sigmaos-shared-mime-info`
+- **Provides:** update-mime-database, sigmaos-shared-mime-info
 - **Depends on:** —
 
 ## What's next
