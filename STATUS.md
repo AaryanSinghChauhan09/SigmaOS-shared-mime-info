@@ -15,7 +15,7 @@
 
 ## Contract
 
-- Provides:  component
+- Provides:  `update-mime-database`, `sigmaos-shared-mime-info`
 - Depends on:  
 - Interconnect hook: `tools-sigmaos.sh`
 
