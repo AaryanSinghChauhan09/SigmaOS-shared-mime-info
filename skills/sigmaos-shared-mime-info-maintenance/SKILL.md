@@ -20,7 +20,7 @@ Use this skill whenever modifying `SigmaOS-shared-mime-info` code, tests, manife
 | **Language** | rust |
 | **License** | GPL-3.0-or-later |
 | **Tier** | Tier 2 |
-| **Provides** | "component" |
+| **Provides** | "update-mime-database", "sigmaos-shared-mime-info" |
 | **Depends on** | None declared |
 
 ## 2. Current Status
